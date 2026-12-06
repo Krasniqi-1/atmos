@@ -82,3 +82,6 @@
 #cloud-status{color:#5c6d50}
 
 .archive-controls { display:flex; flex-wrap:wrap; align-items:center; gap:.65rem; margin:1rem 0; font-size:.85rem; }.archive-controls input,.archive-controls select { font:inherit; padding:.4rem; border:1px solid #bbc4b7; border-radius:.4rem; background:white; }
+
+#period-navigation:not([hidden]) { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem 1rem; margin: .75rem 0; font-size: .875rem; }
+#period-position { width: min(12rem, 100%); accent-color: #718e54; }

@@ -89,6 +89,11 @@
         </div>
 
         <article class="chart-panel panel"><div class="panel-heading"><div><div class="section-eyebrow">THE BIGGER PICTURE</div><h2>Climate over time</h2></div><div class="chart-controls"><div id="metric-switch" class="segmented" role="group" aria-label="Chart metric"><button class="active" data-metric="temperature">Temperature</button><button data-metric="humidity">Humidity</button></div><div id="range-switch" class="segmented range-switch" role="group" aria-label="Chart time range"><button data-range="15">15m</button><button class="active" data-range="60">1h</button><button data-range="360">6h</button><button data-range="1440">Daily</button><button data-range="10080">Weekly</button></div></div></div>
+          <div id="period-navigation" hidden>
+            <label for="period-position">Browse history</label>
+            <input id="period-position" type="range" min="0" max="6" step="1" value="6">
+            <output for="period-position" id="period-dates"></output>
+          </div>
           <span role="status" id="archive-status"></span>
           <div class="chart-meta"><span><i id="legend-dot"></i><span id="legend-label">Temperature</span> <strong id="chart-current">—</strong></span><span id="chart-count">0 readings in this window</span></div>
           <div class="chart-container" id="chart-container"><svg id="climate-chart" viewBox="0 0 1000 244" role="img" aria-label="Temperature over the last hour"></svg><div id="chart-tooltip" class="chart-tooltip" hidden></div><div id="chart-empty" class="chart-empty" hidden><span class="empty-icon"><svg><use href="#i-wave"/></svg></span><strong>Waiting for your first reading</strong><span>Connect your ESP32 or explore the demo.</span><button id="empty-demo" class="text-button">Explore demo →</button></div></div>

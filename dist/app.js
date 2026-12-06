@@ -103,6 +103,10 @@ $$('[data-metric]').forEach(button => button.addEventListener('click', () => {
 $$('[data-range]').forEach(button => button.addEventListener('click', () => {
   resetArchiveChart();
   state.range = Number(button.dataset.range);
+  $('#period-navigation').hidden = state.range < 1440;
+  const slider = $('#period-position');
+  slider.max = state.range === 10080 ? 11 : 6;
+  slider.value = slider.max;
   if (state.range >= 1440) loadPeriodChart();
   else if (state.mode === 'cloud' && cloudKey && state.range >= 60) loadCloudWindow(state.range);
   renderChart();
@@ -210,12 +214,21 @@ async function loadCloudWindow(minutes) {
   }
   renderChart();
 }
+const periodSlider = $('#period-position');
+periodSlider.addEventListener('input', loadPeriodChart);
 let dayChartTimer;
 function loadPeriodChart() {
   const interval = 5 * 60000;
-  const end = Math.floor(Date.now() / interval) * interval;
-  loadArchive(new Date(end - state.range * 60000), new Date(end));
-  dayChartTimer = setTimeout(loadPeriodChart, end + interval - Date.now() + 10);
+  const span = state.range * 60000;
+  const offset = Number(periodSlider.max) - Number(periodSlider.value);
+  const latest = Math.floor(Date.now() / interval) * interval;
+  const to = latest - offset * span;
+  const from = to - span;
+  const dates = rangeDescription({ from, to });
+  $('#period-dates').textContent = dates;
+  periodSlider.setAttribute('aria-valuetext', dates);
+  loadArchive(new Date(from), new Date(to));
+  if (offset === 0) dayChartTimer = setTimeout(loadPeriodChart, latest + interval - Date.now() + 10);
 }
 function resetArchiveChart() {
   clearTimeout(dayChartTimer);
