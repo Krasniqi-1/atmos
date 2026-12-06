@@ -104,7 +104,8 @@ $$('[data-range]').forEach(button => button.addEventListener('click', () => {
   resetArchiveChart();
   state.range = Number(button.dataset.range);
   syncChartScroll();
-  if (state.mode === 'cloud' && cloudKey && state.range >= 60) loadCloudWindow(state.range);
+  if (state.range === 1440) loadDayChart();
+  else if (state.mode === 'cloud' && cloudKey && state.range >= 60) loadCloudWindow(state.range);
   renderChart();
 }));
 const display = (value, suffix = '') => Number.isFinite(value) ? `${value.toFixed(1)}${suffix}` : '—';
@@ -210,7 +211,15 @@ async function loadCloudWindow(minutes) {
   }
   renderChart();
 }
+let dayChartTimer;
+function loadDayChart() {
+  const interval = 5 * 60000;
+  const end = Math.floor(Date.now() / interval) * interval;
+  loadArchive(new Date(end - 24 * HOUR), new Date(end));
+  dayChartTimer = setTimeout(loadDayChart, end + interval - Date.now() + 10);
+}
 function resetArchiveChart() {
+  clearTimeout(dayChartTimer);
   cloudWindowRows = [];
   archiveRequest?.abort();
   archiveRequest = null;
