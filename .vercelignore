@@ -1,0 +1,19 @@
+# Local configuration, device credentials and collected readings
+.env*
+**/.env*
+local.config.json
+**/secrets.h
+data/
+*.log
+*.csv
+*.pem
+*.key
+
+# Local tools and documents are outside the hosted application
+firmware/
+docs/
+tests/
+test-results/
+*.docx
+*.pdf
+*.zip
