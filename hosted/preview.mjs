@@ -141,7 +141,9 @@ export function createPreviewHandler(env, connect = neon, verifyIdentity = creat
         }
         const [device] = await sql`SELECT name, source FROM atmos_devices WHERE id = ${deviceId} AND workspace_id = ${workspace}`;
         if (!device) return reply(404, { error: 'not_found' });
-        const summaries = await sql`WITH pieces AS (
+        let summaries;
+        try {
+          summaries = await sql`WITH pieces AS (
           SELECT bucket_start,sample_count,temperature_min,temperature_avg,temperature_max,humidity_min,humidity_avg,humidity_max
           FROM atmos_reading_rollups WHERE device_id = ${deviceId} AND compacted
             AND bucket_start >= ${start} AND bucket_start < ${end}
@@ -155,6 +157,14 @@ export function createPreviewHandler(env, connect = neon, verifyIdentity = creat
           max(temperature_max) AS "temperatureMax",min(humidity_min) AS "humidityMin",
           sum(humidity_avg*sample_count)/sum(sample_count) AS "humidityAvg",max(humidity_max) AS "humidityMax"
           FROM pieces GROUP BY bucket_start ORDER BY bucket_start DESC`;
+        } catch (error) {
+          // Older databases can serve charts from individual measurements before archive migration.
+          if (!['42P01', '42703'].includes(error.code)) throw error;
+          summaries = await sql`SELECT date_bin('5 minutes', measured_at,timestamptz '2000-01-01') AS "bucketStart",count(*)::int AS "sampleCount",
+            min(temperature) AS "temperatureMin",avg(temperature) AS "temperatureAvg",max(temperature) AS "temperatureMax",min(humidity) AS "humidityMin",avg(humidity) AS "humidityAvg",max(humidity) AS "humidityMax"
+          FROM atmos_readings WHERE device_id = ${deviceId} AND measured_at >= ${start} AND measured_at < ${end}
+          GROUP BY 1 ORDER BY 1 DESC`;
+        }
         return reply(200, { device, intervalSeconds: 300, summaries });
       }
 

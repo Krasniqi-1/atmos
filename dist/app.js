@@ -54,7 +54,6 @@ function updateDemo() {
 function setMode(mode, explicit = true) {
   resetArchiveChart();
   resetLogPage();
-  syncChartScroll();
   state.mode = mode;
   if (explicit) {
     state.explicitMode = true;
@@ -62,6 +61,7 @@ function setMode(mode, explicit = true) {
   }
   if (mode !== 'cloud') { cloudEpoch++; cloudRequest?.abort(); }
   if (mode === 'demo') updateDemo();
+  if (state.range >= 1440 && (mode !== 'cloud' || cloudKey)) loadPeriodChart();
   render();
   if (state.page === 'readings') refreshLogHistory();
 }
@@ -103,8 +103,7 @@ $$('[data-metric]').forEach(button => button.addEventListener('click', () => {
 $$('[data-range]').forEach(button => button.addEventListener('click', () => {
   resetArchiveChart();
   state.range = Number(button.dataset.range);
-  syncChartScroll();
-  if (state.range === 1440) loadDayChart();
+  if (state.range >= 1440) loadPeriodChart();
   else if (state.mode === 'cloud' && cloudKey && state.range >= 60) loadCloudWindow(state.range);
   renderChart();
 }));
@@ -212,11 +211,11 @@ async function loadCloudWindow(minutes) {
   renderChart();
 }
 let dayChartTimer;
-function loadDayChart() {
+function loadPeriodChart() {
   const interval = 5 * 60000;
   const end = Math.floor(Date.now() / interval) * interval;
-  loadArchive(new Date(end - 24 * HOUR), new Date(end));
-  dayChartTimer = setTimeout(loadDayChart, end + interval - Date.now() + 10);
+  loadArchive(new Date(end - state.range * 60000), new Date(end));
+  dayChartTimer = setTimeout(loadPeriodChart, end + interval - Date.now() + 10);
 }
 function resetArchiveChart() {
   clearTimeout(dayChartTimer);
@@ -226,42 +225,6 @@ function resetArchiveChart() {
   archiveChart = null;
   $('#archive-status').textContent = '';
 }
-$('#chart-from').value = $('#chart-through').value = localInput(new Date()).slice(0, 10);
-$('#archive-chart-form').addEventListener('submit', async event => {
-  event.preventDefault();
-  const from = new Date($('#chart-from').value + 'T00:00:00');
-  const until = new Date($('#chart-through').value + 'T00:00:00');
-  until.setDate(until.getDate() + 1);
-  const period = $('#chart-period').value;
-  if (period !== 'custom') {
-    if (period === 'week') from.setDate(from.getDate() - (from.getDay() + 6) % 7);
-    if (period === 'month') from.setDate(1);
-    until.setTime(from.getTime());
-    if (period === 'month') until.setMonth(until.getMonth() + 1);
-    else until.setDate(until.getDate() + (period === 'week' ? 7 : 1));
-    $('#chart-through').value = localInput(new Date(+until - 1)).slice(0,10);
-  }
-  await loadArchive(from, until);
-});
-function syncChartScroll() {
-  const steps = {15:48,60:24,360:28,1440:30};
-  const slider = $('#chart-scroll');
-  slider.max = steps[state.range] - 1;
-  slider.value = slider.max;
-}
-$('#chart-scroll').addEventListener('input', event => {
-  const offset = Number(event.target.max) - Number(event.target.value);
-  const span = state.range * 60000;
-  const end = Date.now() - offset * span;
-  loadArchive(new Date(end - span), new Date(end));
-});
-$('#chart-today').addEventListener('click', () => {
-  $('#chart-period').value = 'day';
-  $('#chart-from').value = $('#chart-through').value = localInput(new Date()).slice(0,10);
-  syncChartScroll();
-  $('#archive-chart-form').requestSubmit();
-});
-syncChartScroll();
 async function loadArchive(from, until) {
   resetArchiveChart();
   if (!(until > from) || until - from > 31 * 24 * HOUR) {
