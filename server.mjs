@@ -199,24 +199,80 @@ export async function createAtmosServer(options = {}) {
       if (req.headers['sec-fetch-site'] === 'cross-site') return json(res, 403, { error: 'Cross-site requests are disabled' });
       prune();
 
+      if (url.pathname === '/docs' || url.pathname.startsWith('/docs/')) {
+        if (!localRequest(req) || !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) return json(res, 403, { error: 'Open documentation on localhost.' });
+        if (req.method !== 'GET') return json(res, 405, { error: 'Read-only documentation.' });
+        const resources = new Map([
+          ['/docs', ['docs/index.html', 'text/html']],
+          ['/docs/', ['docs/index.html', 'text/html']],
+          ['/docs/init.js', ['docs/init.js', 'text/javascript']],
+          ['/docs/openapi.json', ['openapi.json', 'application/json']],
+          ['/docs/swagger-ui.css', ['node_modules/swagger-ui-dist/swagger-ui.css', 'text/css']],
+          ['/docs/swagger-ui-bundle.js', ['node_modules/swagger-ui-dist/swagger-ui-bundle.js', 'text/javascript']]
+        ]);
+        const resource = resources.get(url.pathname);
+        if (!resource) return json(res, 404, { error: 'Unknown documentation resource.' });
+        const data = await readFile(path.join(ROOT, resource[0]));
+        res.writeHead(200, { 'Content-Type': resource[1] + '; charset=utf-8' });
+        return res.end(data);
+      }
+
+      const cloudResource = url.pathname.match(/^\/api\/cloud\/(readings|export\.csv|rollups)$/)?.[1];
+      if (req.method === 'GET' && cloudResource) {
+        const key = req.headers.authorization;
+        if (!/^Bearer [A-Za-z0-9_-]{43}$/.test(key ?? '')) return json(res, 401, { error: 'Device key required' });
+        const upstreamUrl = new URL('/api/v1/device/' + cloudResource, 'https://atmos-roan.vercel.app');
+        upstreamUrl.search = url.search;
+        let upstream;
+        try {
+          upstream = await fetch(upstreamUrl, {
+            headers: { Authorization: key }, redirect: 'error', signal: AbortSignal.timeout(12000),
+          });
+        } catch {
+          return json(res, 502, { error: 'Cloud feed unavailable' });
+        }
+        res.writeHead(upstream.status, {
+          'Content-Type': upstream.headers.get('content-type') ?? 'application/octet-stream',
+          'Cache-Control': 'no-store',
+        });
+        return res.end(Buffer.from(await upstream.arrayBuffer()));
+      }
+
       if (req.method === 'GET' && url.pathname === '/api/status') return json(res, 200, status());
       if (req.method === 'GET' && url.pathname === '/api/readings') return json(res, 200, { readings, ...status() });
+      if (req.method === 'GET' && url.pathname === '/api/history/rollups') {
+        const range = readDateRange(url.searchParams);
+        if (!Number.isFinite(range.from) || !Number.isFinite(range.to) || range.to - range.from > 31 * DAY) return json(res, 400, { error: 'Choose a range of up to 31 days.' });
+        const buckets = new Map();
+        for await (const row of archivedReadings(range)) {
+          if (res.destroyed) return;
+          const start = Math.floor(Date.parse(row.measuredAt) / 300000) * 300000;
+          const bucket = buckets.get(start) ?? { bucketStart: new Date(start).toISOString(), sampleCount: 0, temperatureAvg: 0, humidityAvg: 0 };
+          bucket.sampleCount++;
+          bucket.temperatureAvg += (row.temperature - bucket.temperatureAvg) / bucket.sampleCount;
+          bucket.humidityAvg += (row.humidity - bucket.humidityAvg) / bucket.sampleCount;
+          buckets.set(start, bucket);
+        }
+        return json(res, 200, { summaries: [...buckets.values()] });
+      }
       if (req.method === 'GET' && url.pathname === '/api/history') {
         const range = readDateRange(url.searchParams);
         const limit = Number(url.searchParams.get('limit') ?? 100);
         if (!Number.isInteger(limit) || limit < 1 || limit > 500) return json(res, 400, { error: 'limit must be between 1 and 500.' });
+        const offset = Number(url.searchParams.get('offset') ?? 0);
+        if (!Number.isSafeInteger(offset) || offset < 0) return json(res,400,{error: 'invalid_offset'});
         const matches = [];
         let count = 0;
         for await (const row of archivedReadings(range)) {
           if (res.destroyed) return;
           count++;
-          if (matches.length === limit && row.measuredAt < matches.at(-1).measuredAt) continue;
+          if (matches.length === limit + offset && row.measuredAt < matches.at(-1).measuredAt) continue;
           let low = 0, high = matches.length;
           while (low < high) { const mid = (low + high) >>> 1; if (matches[mid].measuredAt > row.measuredAt) low = mid + 1; else high = mid; }
           matches.splice(low, 0, row);
-          if (matches.length > limit) matches.pop();
+          if (matches.length > limit + offset) matches.pop();
         }
-        return json(res, 200, { readings: matches, count, limit });
+        return json(res, 200, { readings: matches.slice(offset), count, limit });
       }
       if (req.method === 'GET' && url.pathname === '/api/setup') {
         return json(res, 200, { ...status(), localAccess: localRequest(req), deviceToken: localRequest(req) ? config.deviceToken : null });
@@ -365,7 +421,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       const addresses = Object.values(os.networkInterfaces()).flat().filter(n => n && n.family === 'IPv4' && !n.internal);
       for (const { address } of addresses) console.log(`  ESP32 API:  http://${address}:${requestedPort}/api/readings`);
       if (!addresses.length) console.log('  No LAN IPv4 address detected. Connect your PC to the same network as the ESP32.');
-      console.log('\n  Open Device setup in the dashboard for your configured Arduino sketch.\n  Real measurements are saved in dp/data/measurements/. Keep this window open. Press Ctrl+C to stop.\n');
+      console.log('\n  Open Device setup in the dashboard for your configured Arduino sketch.\n  Local measurements are saved in the configured data directory. Keep this window open. Press Ctrl+C to stop.\n');
       await openDashboard();
       for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, async () => { await app.close(); process.exit(0); });
     }

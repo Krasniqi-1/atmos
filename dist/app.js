@@ -2,6 +2,9 @@ const $ = selector => document.querySelector(selector);
 const $$ = selector => [...document.querySelectorAll(selector)];
 const HOUR = 3_600_000;
 const hostedDemo = document.documentElement.hasAttribute('data-hosted-demo');
+const livePage = location.pathname.replace(/\/$/, '') === '/live';
+let cloudKey, cloudRequest, cloudEpoch = 0;
+const cloudSource = { rows: [], connected: false, loaded: false };
 const state = {
   mode: 'live', explicitMode: false, page: 'overview', metric: 'temperature', range: 60,
   readings: [], demo: [], connected: false, loaded: false, setup: null, sketch: '', chart: null,
@@ -23,7 +26,7 @@ function toast(message) {
   clearTimeout(toastTimeout);
   toastTimeout = setTimeout(() => { $('#toast').hidden = true; }, 3500);
 }
-function currentReadings() { return state.mode === 'demo' ? state.demo : state.readings; }
+function currentReadings() { return state.mode === 'demo' ? state.demo : state.mode === 'cloud' ? cloudSource.rows : state.readings; }
 function latest() { return currentReadings().at(-1); }
 function sampleDemo(t) {
   const x = t / HOUR;
@@ -49,11 +52,15 @@ function updateDemo() {
   return changed;
 }
 function setMode(mode, explicit = true) {
+  resetArchiveChart();
+  resetLogPage();
+  syncChartScroll();
   state.mode = mode;
   if (explicit) {
     state.explicitMode = true;
     try { sessionStorage.setItem('atmos-source', mode); } catch { /* Optional preference. */ }
   }
+  if (mode !== 'cloud') { cloudEpoch++; cloudRequest?.abort(); }
   if (mode === 'demo') updateDemo();
   render();
   if (state.page === 'readings') refreshLogHistory();
@@ -94,7 +101,10 @@ $$('[data-metric]').forEach(button => button.addEventListener('click', () => {
   renderChart();
 }));
 $$('[data-range]').forEach(button => button.addEventListener('click', () => {
+  resetArchiveChart();
   state.range = Number(button.dataset.range);
+  syncChartScroll();
+  if (state.mode === 'cloud' && cloudKey && state.range >= 60) loadCloudWindow(state.range);
   renderChart();
 }));
 const display = (value, suffix = '') => Number.isFinite(value) ? `${value.toFixed(1)}${suffix}` : '—';
@@ -103,18 +113,22 @@ function updateConnection() {
   const demo = state.mode === 'demo';
   const age = row ? Math.max(0, Date.now() - Date.parse(row.measuredAt)) : Infinity;
   const stale = age > 20000;
+  const cloud = state.mode === 'cloud';
+  const connected = cloud ? cloudSource.connected : state.connected;
+  const loaded = cloud ? cloudSource.loaded : state.loaded;
   let label = 'Awaiting device', css = '';
   if (demo) { label = 'Simulated feed'; css = 'is-demo'; }
-  else if (!state.connected) { label = state.loaded ? 'Server disconnected' : 'Connecting…'; css = 'is-stale'; }
+  else if (cloud && !cloudKey) { label = 'Device key required'; css = 'is-stale'; }
+  else if (!connected) { label = loaded ? 'Connection interrupted' : 'Connecting…'; css = 'is-stale'; }
   else if (row && !stale) { label = 'Live · every 6s'; css = 'is-live'; }
   else if (row) { label = 'Readings stale'; css = 'is-stale'; }
   const feed = $('#feed-state');
   feed.textContent = label;
   feed.className = `feed-state ${css}`;
-  $('#connection-notice').hidden = hostedDemo || state.connected || !state.loaded;
+  $('#connection-notice').hidden = hostedDemo || cloud || connected || !loaded;
   const topPill = $('.local-pill');
-  topPill.lastChild.textContent = hostedDemo ? ' Hosted demo' : state.connected ? ' Local server' : ' Server offline';
-  $('#device-badge').textContent = demo ? 'Demo feed' : !state.connected ? 'Disconnected' : !row ? 'No device' : stale ? 'Stale' : 'Connected';
+  topPill.lastChild.textContent = cloud ? ' Cloud device' : hostedDemo ? ' Hosted demo' : connected ? ' Local server' : ' Server offline';
+  $('#device-badge').textContent = demo ? 'Demo feed' : !connected ? 'Disconnected' : !row ? 'No device' : stale ? 'Stale' : 'Connected';
   $('#last-seen').textContent = !row ? 'Not yet' : age < 1000 ? 'Just now' : age < 60000 ? `${Math.floor(age / 1000)} sec ago` : age < HOUR ? `${Math.floor(age / 60000)} min ago` : `${Math.floor(age / HOUR)} hr ago`;
   $('#last-seen').title = row ? dateTime.format(new Date(row.measuredAt)) : 'No measurements';
   if (row && stale && !demo) {
@@ -123,7 +137,7 @@ function updateConnection() {
     $('#comfort-title').textContent = 'A pause in the picture.';
     $('#comfort-description').textContent = 'No fresh measurement for over 20 seconds. Check your sensor and Wi-Fi.';
   }
-  $('#footer-status').textContent = demo ? 'DEMO DATA · SIMULATED' : 'LOCAL FIRST. ALWAYS.';
+  $('#footer-status').textContent = demo ? 'DEMO DATA · SIMULATED' : cloud ? 'LIVE DATA · NEON POSTGRESQL' : 'LOCAL DATA · ESP32';
   // The wiring represents real device contact, independent of the demo selector.
   const deviceRow = state.readings.at(-1);
   const deviceAge = deviceRow ? Math.max(0, Date.now() - Date.parse(deviceRow.measuredAt)) : Infinity;
@@ -162,8 +176,135 @@ function renderMetrics() {
   $('#comfort-marker').style.left = `${row ? Math.max(1, Math.min(98, (t - 10) / 25 * 100)) : 50}%`;
   $('#comfort-marker').hidden = !row;
 }
+let archiveChart = null;
+let archiveRequest = null;
+let cloudWindowRows = [];
+async function loadCloudWindow(minutes) {
+  const controller = archiveRequest = new AbortController();
+  const end = Date.now() + 1;
+  const begin = end - minutes * 60000;
+  $('#archive-status').textContent = 'Loading saved readings…';
+  try {
+    const rows = [];
+    // Bounded exports cover the selected dates even when summaries have not been generated.
+    for (let from = begin; from < end; from += 6 * HOUR) {
+      const bounds = { from, to: Math.min(end, from + 6 * HOUR) };
+      const response = await cloudFetch('export.csv', bounds, { signal: controller.signal });
+      if (!response.ok) throw new Error();
+      const [header, ...lines] = (await response.text()).trim().split(/\r?\n/);
+      const columns = header.split(',');
+      const indexes = ['reading_id', 'measured_at_utc', 'temperature_c', 'humidity_percent'].map(name => columns.indexOf(name));
+      if (indexes.includes(-1)) throw new Error();
+      for (const line of lines) {
+        const fields = line.split(',');
+        const [readingId, measuredAt, temperature, humidity] = indexes.map(index => fields[index]);
+        rows.push({ readingId, measuredAt, temperature: Number(temperature), humidity: Number(humidity) });
+      }
+    }
+    if (archiveRequest !== controller) return;
+    cloudWindowRows = rows;
+    $('#archive-status').textContent = '';
+  } catch {
+    if (archiveRequest !== controller) return;
+    $('#archive-status').textContent = 'Saved history could not be loaded. Showing available live readings.';
+  }
+  renderChart();
+}
+function resetArchiveChart() {
+  cloudWindowRows = [];
+  archiveRequest?.abort();
+  archiveRequest = null;
+  archiveChart = null;
+  $('#archive-status').textContent = '';
+}
+$('#chart-from').value = $('#chart-through').value = localInput(new Date()).slice(0, 10);
+$('#archive-chart-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const from = new Date($('#chart-from').value + 'T00:00:00');
+  const until = new Date($('#chart-through').value + 'T00:00:00');
+  until.setDate(until.getDate() + 1);
+  const period = $('#chart-period').value;
+  if (period !== 'custom') {
+    if (period === 'week') from.setDate(from.getDate() - (from.getDay() + 6) % 7);
+    if (period === 'month') from.setDate(1);
+    until.setTime(from.getTime());
+    if (period === 'month') until.setMonth(until.getMonth() + 1);
+    else until.setDate(until.getDate() + (period === 'week' ? 7 : 1));
+    $('#chart-through').value = localInput(new Date(+until - 1)).slice(0,10);
+  }
+  await loadArchive(from, until);
+});
+function syncChartScroll() {
+  const steps = {15:48,60:24,360:28,1440:30};
+  const slider = $('#chart-scroll');
+  slider.max = steps[state.range] - 1;
+  slider.value = slider.max;
+}
+$('#chart-scroll').addEventListener('input', event => {
+  const offset = Number(event.target.max) - Number(event.target.value);
+  const span = state.range * 60000;
+  const end = Date.now() - offset * span;
+  loadArchive(new Date(end - span), new Date(end));
+});
+$('#chart-today').addEventListener('click', () => {
+  $('#chart-period').value = 'day';
+  $('#chart-from').value = $('#chart-through').value = localInput(new Date()).slice(0,10);
+  syncChartScroll();
+  $('#archive-chart-form').requestSubmit();
+});
+syncChartScroll();
+async function loadArchive(from, until) {
+  resetArchiveChart();
+  if (!(until > from) || until - from > 31 * 24 * HOUR) {
+    $('#archive-status').textContent = 'Choose a period of up to 31 days.';
+    renderChart();
+    return;
+  }
+  const bounds = { from: +from, to: +until };
+  const controller = archiveRequest = new AbortController();
+  archiveChart = { ...bounds, rows: [] };
+  renderChart();
+  $('#archive-status').textContent = 'Loading averages…';
+  try {
+    let rows;
+    if (state.mode === 'demo') {
+      const buckets = new Map();
+      for (const row of filterDemoRows(bounds)) {
+        const start = Math.floor(Date.parse(row.measuredAt) / 300000) * 300000;
+        const bucket = buckets.get(start) ?? { measuredAt: new Date(start).toISOString(), temperature: 0, humidity: 0, count: 0 };
+        bucket.count++;
+        for (const metric of ['temperature','humidity']) bucket[metric] += (row[metric] - bucket[metric]) / bucket.count;
+        buckets.set(start, bucket);
+      }
+      rows = [...buckets.values()];
+    } else {
+      const response = state.mode === 'cloud'
+        ? await cloudFetch('rollups', bounds, { signal: controller.signal })
+        : await fetch('/api/history/rollups?' + rangeParams(bounds), { signal: controller.signal });
+      if (!response.ok) throw new Error();
+      const { summaries } = await response.json();
+      rows = summaries.map(b => ({ measuredAt: b.bucketStart, temperature: Number(b.temperatureAvg), humidity: Number(b.humidityAvg) }))
+        .sort((a,b) => Date.parse(a.measuredAt) - Date.parse(b.measuredAt));
+    }
+    if (archiveRequest !== controller) return;
+    archiveChart.rows = rows;
+    $('#archive-status').textContent = rows.length ? 'Five-minute averages' : 'No five-minute summaries available for these dates.';
+  } catch {
+    if (archiveRequest !== controller) return;
+    $('#archive-status').textContent = 'Could not load summaries. Check the connection and try again.';
+  }
+  renderChart();
+}
 function chartRows() {
+  if (archiveChart) return archiveChart.rows;
   const cutoff = Date.now() - state.range * 60000;
+  if (state.mode === 'cloud' && cloudWindowRows.length) {
+    const readings = new Map();
+    for (const row of [...cloudWindowRows, ...currentReadings()]) {
+      if (Date.parse(row.measuredAt) >= cutoff) readings.set(row.readingId, row);
+    }
+    return [...readings.values()].sort((a,b) => Date.parse(a.measuredAt) - Date.parse(b.measuredAt));
+  }
   return currentReadings().filter(r => Date.parse(r.measuredAt) >= cutoff);
 }
 function niceStep(n) {
@@ -192,6 +333,7 @@ function renderChart() {
   $('#chart-current').textContent = display(rows.at(-1)?.[metric], ` ${unit}`);
   $('#chart-current').style.color = color;
   $('#chart-count').textContent = `${rows.length.toLocaleString()} reading${rows.length === 1 ? '' : 's'} in this window`;
+  if (archiveChart) $('#chart-count').textContent = `${rows.length} five-minute intervals`;
   const values = rows.map(r => r[metric]);
   const min = values.length ? Math.min(...values) : null;
   const max = values.length ? Math.max(...values) : null;
@@ -204,7 +346,7 @@ function renderChart() {
   const width = Math.max(250, $('#chart-container').clientWidth);
   const height = $('#chart-container').clientHeight;
   const left = 38, right = width - 13, top = 14, bottom = height - 31;
-  const end = Date.now(), start = end - state.range * 60000;
+  const end = archiveChart?.to ?? Date.now(), start = archiveChart?.from ?? end - state.range * 60000;
   const span = min == null ? 2 : Math.max(isTemp ? 1 : 4, max - min);
   const step = niceStep(span / 3);
   const lo = min == null ? (isTemp ? 20 : 40) : Math.floor((min - span * .15) / step) * step;
@@ -214,6 +356,7 @@ function renderChart() {
   svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
   svg.setAttribute('tabindex', rows.length ? '0' : '-1');
   svg.setAttribute('aria-label', `${isTemp ? 'Temperature' : 'Humidity'} over the last ${state.range < 60 ? `${state.range} minutes` : `${state.range / 60} hours`}. ${rows.length} readings. Use left and right arrows to inspect readings.`);
+  if (archiveChart) svg.setAttribute('aria-label', `${metric}, five-minute averages. ${rangeDescription(archiveChart)}. ${rows.length} intervals.`);
   let html = `<title>${isTemp ? 'Temperature' : 'Humidity'} history</title><desc>Minimum ${display(min, unit)}, average ${display(average, unit)}, maximum ${display(max, unit)}. Missing measurements appear as gaps. Demo readings are simulated.</desc><defs><linearGradient id="chart-fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${color}" stop-opacity=".16"/><stop offset="100%" stop-color="${color}" stop-opacity=".015"/></linearGradient></defs>`;
   for (let i = 0; i <= 4; i++) {
     const v = lo + (hi - lo) * i / 4, yy = y(v);
@@ -222,7 +365,7 @@ function renderChart() {
   const ticks = width < 450 ? 3 : 6;
   for (let i = 0; i <= ticks; i++) {
     const t = start + (end - start) * i / ticks;
-    html += `<text x="${x(t)}" y="${height - 7}" text-anchor="${i === 0 ? 'start' : i === ticks ? 'end' : 'middle'}">${timeFormat.format(new Date(t))}</text>`;
+    html += `<text x="${x(t)}" y="${height - 7}" text-anchor="${i === 0 ? 'start' : i === ticks ? 'end' : 'middle'}">${(archiveChart && end - start > 24 * HOUR ? dateTime : timeFormat).format(new Date(t))}</text>`;
   }
   // Min/max buckets preserve short-lived spikes while bounding SVG complexity.
   const rawSegments = [];
@@ -230,7 +373,7 @@ function renderChart() {
   // Identify outages before downsampling so wide windows preserve every real gap.
   for (const row of rows) {
     const previous = segment.at(-1);
-    if (previous && Date.parse(row.measuredAt) - Date.parse(previous.measuredAt) > 18000) { rawSegments.push(segment); segment = []; }
+    if (previous && Date.parse(row.measuredAt) - Date.parse(previous.measuredAt) > (archiveChart ? 300000 : 18000)) { rawSegments.push(segment); segment = []; }
     segment.push(row);
   }
   if (segment.length) rawSegments.push(segment);
@@ -362,6 +505,7 @@ $('#log-range').addEventListener('change', updateFilterDraft);
 document.addEventListener('click', event => { if (!$('#log-date-filter').contains(event.target)) closeDateFilter(false); });
 document.addEventListener('keydown', event => { if (event.key === 'Escape') closeDateFilter(); });
 function applyLogFilter(filter, metrics = state.exportMetrics) {
+  resetLogPage();
   state.logFilter = filter.preset === 'custom' ? filter : { preset: filter.preset, from: '', to: '' };
   state.exportMetrics = [...metrics];
   state.history = { rows: [], count: 0, loading: false, loaded: false, error: '' };
@@ -394,21 +538,35 @@ $('#date-filter-form').addEventListener('submit', event => {
 });
 $$('#export-metrics input').forEach(input => input.addEventListener('change', () => { $('#filter-error').hidden = true; }));
 $('#reset-date-filter').addEventListener('click', () => applyLogFilter({ preset: '24h', from: '', to: '' }, ['temperature', 'humidity']));
+let logOffset = 0, logBounds;
+function resetLogPage() { logOffset = 0; logBounds = null; }
+$('#log-limit').addEventListener('change', () => { resetLogPage(); refreshLogHistory(); });
+for (const [id,direction] of [['#log-older',1],['#log-newer',-1]]) {
+  $(id).addEventListener('click', () => {
+    logBounds ??= filterBounds();
+    logOffset = Math.max(0,logOffset + direction * Number($('#log-limit').value));
+    if (!logOffset) logBounds = null;
+    refreshLogHistory();
+  });
+}
 let historyController, historyRefreshTimer, historyRequest = 0;
 async function refreshLogHistory() {
   clearTimeout(historyRefreshTimer);
   historyController?.abort();
   const request = ++historyRequest;
-  if (state.page !== 'readings' || state.mode === 'demo') { renderLog(); return; }
+  if (state.page !== 'readings' || state.mode === 'demo' || (state.mode === 'cloud' && !cloudKey)) { renderLog(); return; }
   historyController = new AbortController();
   state.history.loading = true; state.history.error = '';
   renderLog();
   try {
-    const response = await fetch(`/api/history?${rangeParams(filterBounds())}`, { signal: historyController.signal, cache: 'no-store' });
+    const bounds = logBounds ?? filterBounds();
+    const response = state.mode === 'cloud'
+      ? await cloudFetch('readings', bounds, { signal: historyController.signal, offset: logOffset, limit: Number($('#log-limit').value) })
+      : await fetch(`/api/history?${rangeParams(bounds)}&offset=${logOffset}&limit=${$('#log-limit').value}`, { signal: historyController.signal, cache: 'no-store' });
     if (!response.ok) throw new Error('Could not load saved readings. Check that the latest server is running, then retry.');
     const data = await response.json();
     if (request !== historyRequest) return;
-    state.history = { rows: data.readings, count: data.count, loading: false, loaded: true, error: '' };
+    state.history = { rows: data.readings, count: data.count ?? data.readings.length, loading: false, loaded: true, error: '' };
   } catch (error) {
     if (request !== historyRequest || error.name === 'AbortError') return;
     state.history = { rows: [], count: 0, loading: false, loaded: false, error: error.message };
@@ -416,7 +574,7 @@ async function refreshLogHistory() {
   renderLog();
 }
 function scheduleLogRefresh() {
-  if (state.page === 'readings' && state.mode === 'live' && !state.history.loading) {
+  if (state.page === 'readings' && state.mode !== 'demo' && !state.history.loading) {
     clearTimeout(historyRefreshTimer);
     historyRefreshTimer = setTimeout(refreshLogHistory, 200);
   }
@@ -425,11 +583,13 @@ $('#retry-history').addEventListener('click', refreshLogHistory);
 function renderLog() {
   if (state.page !== 'readings') return;
   const demo = state.mode === 'demo';
-  const all = demo ? filterDemoRows().reverse().slice(0, 100) : state.history.rows;
+  const all = demo ? filterDemoRows(logBounds ?? filterBounds()).reverse().slice(logOffset, logOffset + Number($('#log-limit').value)) : state.history.rows;
   const count = demo ? filterDemoRows().length : state.history.count;
+  $('#log-newer').disabled = logOffset === 0;
+  $('#log-older').disabled = logOffset + all.length >= count || state.history.loading;
   $('#log-summary').textContent = !demo && state.history.loading ? 'Loading saved readings…' : `${count.toLocaleString()} matching · ${demo ? 'Simulated' : 'Device data'}`;
   const selectedRange = state.logFilter.preset === 'custom' ? rangeDescription(filterBounds()) : filterNames[state.logFilter.preset];
-  $('#log-table-note').textContent = `${selectedRange} · Showing the latest ${Math.min(100, count).toLocaleString()} matches. Export CSV includes every match · ${exportMetricLabel()}.${demo ? ' Demo has only 24 hours of simulated history.' : ''}`;
+  $('#log-table-note').textContent = `${selectedRange} · Showing ${all.length ? logOffset + 1 : 0}–${logOffset + all.length} of ${count} matches. Export CSV includes every match · ${exportMetricLabel()}.${demo ? ' Demo has only 24 hours of simulated history.' : ''}`;
   $('#history-error').hidden = demo || !state.history.error;
   $('#history-error span').textContent = state.history.error;
   $('#readings-page').setAttribute('aria-busy', !demo && state.history.loading);
@@ -445,7 +605,16 @@ function renderLog() {
     const row = tbody.insertRow();
     [dateTime.format(new Date(reading.measuredAt)), display(reading.temperature, ' °C'), display(reading.humidity, ' %'), reading.rssi != null ? `${reading.rssi} dBm` : '—'].forEach(value => { row.insertCell().textContent = value; });
     const cell = row.insertCell();
-    const badge = document.createElement('span'); badge.className = 'table-source'; badge.textContent = state.mode === 'demo' ? 'Simulated' : 'ESP32'; cell.append(badge);
+    const badge = document.createElement('span');
+    badge.className = 'table-source';
+    if (demo || reading.provenance === 'simulator') {
+      badge.textContent = 'Simulated';
+    } else if (state.mode === 'live' || reading.provenance === 'physical') {
+      badge.textContent = 'Physical sensor';
+    } else {
+      badge.textContent = 'Unknown source';
+    }
+    cell.append(badge);
   }
 }
 function render() {
@@ -467,7 +636,7 @@ async function syncHistory() {
   if (!response.ok) throw new Error('Could not fetch measurements');
   const data = await response.json();
   mergeReadings(data.readings);
-  if (!state.loaded && !state.explicitMode && !state.readings.length) {
+  if (!state.loaded && !state.explicitMode && !state.readings.length && state.mode !== 'cloud') {
     state.mode = 'demo'; updateDemo();
   }
   state.loaded = true;
@@ -569,7 +738,7 @@ $('#export').addEventListener('click', async () => {
   const bounds = state.page === 'readings' ? filterBounds() : { from: Date.now() - 24 * HOUR, to: Date.now() + 1 };
   const demoRows = mode === 'demo' ? filterDemoRows(bounds) : null;
   if (demoRows && !demoRows.length) return toast('No simulated readings in this time range. Choose a more recent range.');
-  if (mode === 'live' && state.page === 'readings' && state.history.loaded && !state.history.loading && !state.history.count) return toast('No readings in this time range. Choose another date or time span.');
+  if (mode !== 'demo' && state.page === 'readings' && state.history.loaded && !state.history.loading && !state.history.count) return toast('No readings in this time range. Choose another date or time span.');
   state.exporting = true;
   $('#export').disabled = true;
   $('#export').setAttribute('aria-busy', 'true');
@@ -582,7 +751,9 @@ $('#export').addEventListener('click', async () => {
     } else {
       const params = rangeParams(bounds);
       params.set('metrics', metrics.join(','));
-      const response = await fetch(`/api/export?${params}`, { cache: 'no-store' });
+      const response = mode === 'cloud'
+        ? await cloudFetch('export.csv', bounds, { metrics })
+        : await fetch(`/api/export?${params}`, { cache: 'no-store' });
       if (!response.ok || !response.headers.get('content-type')?.includes('text/csv')) throw new Error('Export failed. Check that the server is connected and try again.');
       blob = await response.blob();
     }
@@ -599,6 +770,89 @@ $('#export').addEventListener('click', async () => {
     $('#export').removeAttribute('aria-busy');
   }
 });
+function cloudFetch(resource, bounds, { signal, limit, metrics, offset } = {}) {
+  const params = new URLSearchParams();
+  if (bounds) {
+    params.set('start', new Date(bounds.from).toISOString());
+    params.set('end', new Date(bounds.to).toISOString());
+  }
+  if (offset) params.set('offset', offset);
+  if (limit) params.set('limit', limit);
+  if (metrics) params.set('metrics', metrics.join(','));
+  const path = hostedDemo ? '/api/v1/device/' : '/api/cloud/';
+  return fetch(path + resource + '?' + params, {
+    headers: { Authorization: 'Bearer ' + cloudKey }, signal, cache: 'no-store',
+  });
+}
+function openCloudConnection() {
+  $('#cloud-form').hidden = false;
+  $('#cloud-key').focus();
+}
+async function refreshCloud() {
+  if (!cloudKey || cloudRequest) return;
+  const epoch = cloudEpoch;
+  const request = new AbortController();
+  cloudRequest = request;
+  const timeout = setTimeout(() => request.abort(), 13000);
+  try {
+    const response = await cloudFetch('readings', null, { signal: request.signal, limit: 500 });
+    if (epoch !== cloudEpoch) return;
+    if (response.status === 401) {
+      cloudKey = undefined;
+      cloudSource.rows = [];
+      throw new Error('Device key rejected.');
+    }
+    if (!response.ok) throw new Error('Cloud feed unavailable. Retrying when connected.');
+    const { device, readings } = await response.json();
+    if (epoch !== cloudEpoch) return;
+    cloudSource.rows = readings.slice().reverse();
+    cloudSource.connected = true;
+    cloudSource.loaded = true;
+    $('#cloud-status').textContent = 'Connected to ' + device.name;
+    $('#cloud-disconnect').hidden = false;
+    render();
+    scheduleLogRefresh();
+  } catch (error) {
+    if (epoch !== cloudEpoch) return;
+    cloudSource.connected = false;
+    cloudSource.loaded = true;
+    $('#cloud-status').textContent = error.name === 'AbortError' ? 'Cloud request timed out. Retrying.' : error.message;
+    if (!cloudKey) $('#cloud-disconnect').hidden = true;
+    render();
+  } finally {
+    clearTimeout(timeout);
+    if (cloudRequest === request) cloudRequest = undefined;
+  }
+}
+$('#cloud-connect').addEventListener('click', openCloudConnection);
+$('#cloud-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const input = $('#cloud-key');
+  const key = input.value.trim();
+  input.value = '';
+  if (!key) return;
+  cloudKey = key;
+  cloudEpoch++;
+  cloudRequest?.abort();
+  cloudRequest = undefined;
+  cloudSource.rows = [];
+  cloudSource.connected = false;
+  cloudSource.loaded = false;
+  state.history = { rows: [], count: 0, loading: false, error: '', loaded: false };
+  $('#cloud-status').textContent = 'Connecting…';
+  setMode('cloud');
+  refreshCloud();
+});
+$('#cloud-disconnect').addEventListener('click', () => {
+  cloudKey = undefined;
+  cloudSource.rows = [];
+  $('#cloud-status').textContent = '';
+  $('#cloud-disconnect').hidden = true;
+  setMode(hostedDemo ? 'demo' : 'live');
+});
+setInterval(() => {
+  if (state.mode === 'cloud' && !document.hidden) refreshCloud();
+}, 6000);
 if (hostedDemo) {
   state.mode = 'demo';
   updateDemo();
@@ -611,3 +865,4 @@ if (hostedDemo) {
   connectLocalSensor();
 }
 changePage();
+if (livePage) { setMode('cloud'); openCloudConnection(); }

@@ -17,6 +17,21 @@ test('local sensor pipeline', async t => {
   const makeSample = (id, changes = {}) => ({ deviceId: 'esp32-room-01', readingId: id, temperature: 23.4, humidity: 48.2, rssi: -57, uptimeMs: 6000, ageMs: 2000, ...changes });
   const post = (sample, token = app.config.deviceToken, extra = {}) => fetch(`${base}/api/readings`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, ...extra }, body: JSON.stringify(sample) });
 
+  await t.test('serves the four documented operations in read-only mode', async () => {
+    const page = await fetch(base + '/docs');
+    assert.equal(page.status, 200);
+    assert.match(await page.text(), /swagger-ui-bundle.js/);
+    const spec = await (await fetch(base + '/docs/openapi.json')).json();
+    assert.deepEqual(spec, JSON.parse(await readFile(new URL('../openapi.json', import.meta.url))));
+    assert.equal(spec.openapi, '3.1.1');
+    assert.equal(Object.keys(spec.paths).length, 4);
+    const init = await (await fetch(base + '/docs/init.js')).text();
+    assert.match(init, /supportedSubmitMethods: \[\]/);
+    assert.match(init, /validatorUrl: null/);
+    assert.match(init, /persistAuthorization: false/);
+    assert.equal((await fetch(base + '/docs', { method: 'POST' })).status, 405);
+    assert.equal((await fetch(base + '/docs/missing')).status, 404);
+  });
   await t.test('serves application and rejects cross-origin or unknown files', async () => {
     const response = await fetch(base);
     assert.equal(response.status, 200);
@@ -134,6 +149,15 @@ test('date-filtered saved history and exports', async t => {
   const base = `http://127.0.0.1:${port}`;
   const query = new URLSearchParams({ from: new Date(from).toISOString(), to: new Date(to).toISOString() });
 
+  await t.test('charts archived five-minute intervals across delayed and duplicate uploads', async () => {
+    const response = await fetch(`${base}/api/history/rollups?${query}`);
+    assert.equal(response.status, 200);
+    const { summaries } = await response.json();
+    assert.deepEqual(summaries.map(row => row.bucketStart).sort(), [
+      new Date(from).toISOString(), new Date(to - 300000).toISOString()
+    ]);
+    assert.ok(summaries.every(row => row.sampleCount === 1 && row.temperatureAvg === 22.4 && row.humidityAvg === 48));
+  });
   await t.test('reads dates older than the live buffer, with inclusive start and exclusive end', async () => {
     const live = await (await fetch(`${base}/api/readings`)).json();
     assert.equal(live.readings.length, 0);

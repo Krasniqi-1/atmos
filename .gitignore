@@ -8,3 +8,4 @@ test-results/
 firmware/**/secrets.h
 firmware/**/build/
 
+.env*
